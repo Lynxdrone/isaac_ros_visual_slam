@@ -14,7 +14,10 @@ Arguments:
     num_cameras  2 | 4 | 6 | 8 (2 images per ZED), default 2:
                  2: front   4: + rear   6: + left   8: + right
     cameras      any set of ZED, comma separated, overrides num_cameras, e.g. cameras:=left,right
-                 or cameras:=rear,left,right (sorted front, rear, left, right; default '': num_cameras)
+                 or cameras:=rear,left,right (sorted front, rear, left, right, blackfly; default '': num_cameras)
+                 blackfly: FLIR Blackfly S pair, rectified by amiad_nav blackfly_rectify.py (onboard.launch.py, or
+                 blackfly_rectify.launch.py for a bag replay), stamps in IMU time; alone or with any ZED
+                 (cameras:=blackfly, cameras:=front,blackfly), always the last pair
 
 Camera extrinsics: one Epson IMU (imu_link) and, per resolution, the Kalibr camera-IMU calibration of each
 ZED X (<arm>_cameras_imu[_1080p].bag_0-camchain-imucam.yaml, same values as basalt_ros
@@ -24,9 +27,11 @@ comes from that URDF (rover_description rover_amiad.urdf.xacro, started by amiad
 or robot_description:=true).
 
 Inputs (camera index -> topic, optical frame):
-    0,1 front  2,3 rear  4,5 left  6,7 right   (left, right of each ZED; pairs = stereo)
+    0,1 front  2,3 rear  4,5 left  6,7 right   (left, right of each ZED; pairs = stereo), then blackfly
     /zed_<arm>/zed_node/<eye>/gray/rect/image, /zed_<arm>/zed_node/<eye>/gray/rect/camera_info
     zed_<arm>_<eye>_camera_optical_frame_epson
+    blackfly: /stereo/blackfly_<eye>/rect/image, /stereo/blackfly_<eye>/rect/camera_info,
+    blackfly_<eye>_camera_optical_frame_epson
     imu:=true: /imu/data (frame imu_link), cuVSLAM VIO mode
 
 Tuning (tuning:=true, default): the official setting of the ZED set, amiad_nav/config/vio_tuning.yaml (cuvslam:
@@ -68,6 +73,8 @@ IMU_FRAME = 'imu_link'
 # Order matters: cuVSLAM treats cameras (0,1), (2,3), ... as stereo pairs.
 ARMS = ['front', 'rear', 'left', 'right']
 NUM_CAMERAS = ['2', '4', '6', '8']
+# every stereo pair of a set (cameras:=): the ZED, then the rectified FLIR Blackfly S pair
+CAMERAS = ARMS + ['blackfly']
 
 # Calibration (amiad_nav/config/isaac/): camera_poses.yaml, T_imu_cam per resolution and camera:
 # (x, y, z, qx, qy, qz, qw) of the camera optical frame in the Epson IMU frame (x forward, y left, z up),
@@ -88,7 +95,8 @@ def amiad_config_dir():
 def load_calibration():
     import yaml
     d = amiad_config_dir()
-    with open(os.path.join(d, 'camera_poses.yaml')) as f:
+    # AMIAD_ISAAC_CAMERA_POSES: another camera_poses.yaml (offline evaluation of an older calibration)
+    with open(os.environ.get('AMIAD_ISAAC_CAMERA_POSES') or os.path.join(d, 'camera_poses.yaml')) as f:
         poses = yaml.safe_load(f)
     with open(os.path.join(d, 'imu_epson.yaml')) as f:
         imu = yaml.safe_load(f)
@@ -106,12 +114,19 @@ def load_tuning(arms):
     path = os.path.join(os.path.dirname(amiad_config_dir()), 'vio_tuning.yaml')
     if not os.path.isfile(path):
         return {}, path
-    name = 'all' if len(arms) == len(ARMS) else '_'.join(arms)
+    name = 'all' if list(arms) == ARMS else '_'.join(arms)
     with open(path) as f:
         return (yaml.safe_load(f) or {}).get('cuvslam', {}).get(name, {}), path
 
 IMAGE_TOPIC = '/zed_{arm}/zed_node/{eye}/gray/rect/image'
 INFO_TOPIC = '/zed_{arm}/zed_node/{eye}/gray/rect/camera_info'
+BLACKFLY_TOPIC = '/stereo/blackfly_{eye}/rect/{kind}'
+
+
+def image_topics(arm, eye):
+    if arm == 'blackfly':
+        return BLACKFLY_TOPIC.format(eye=eye, kind='image'), BLACKFLY_TOPIC.format(eye=eye, kind='camera_info')
+    return IMAGE_TOPIC.format(arm=arm, eye=eye), INFO_TOPIC.format(arm=arm, eye=eye)
 
 # sync_matching_threshold_ms when sync_ms is empty: the 2 images of one ZED share a stamp, several ZED
 # streams are stamped independently
@@ -136,7 +151,7 @@ def parse_overrides(text, parameters):
 
 
 def optical_frame(arm, eye, suffix='_epson'):
-    return f'zed_{arm}_{eye}_camera_optical_frame{suffix}'
+    return f'{arm if arm == "blackfly" else "zed_" + arm}_{eye}_camera_optical_frame{suffix}'
 
 
 def launch_setup(context):
@@ -146,9 +161,9 @@ def launch_setup(context):
     camera_arg = LaunchConfiguration('cameras').perform(context).strip()
     if camera_arg:
         names = {a.strip() for a in camera_arg.split(',') if a.strip()}
-        if not names or names - set(ARMS):
-            raise RuntimeError(f"cameras must be a comma separated list of {ARMS}, got '{camera_arg}'")
-        arms = [a for a in ARMS if a in names]
+        if not names or names - set(CAMERAS):
+            raise RuntimeError(f"cameras must be a comma separated list of {CAMERAS}, got '{camera_arg}'")
+        arms = [a for a in CAMERAS if a in names]
         num_cameras = str(2 * len(arms))
     else:
         num_cameras = LaunchConfiguration('num_cameras').perform(context).strip()
@@ -200,8 +215,9 @@ def launch_setup(context):
 
     remappings = []
     for idx, (arm, eye) in enumerate(cameras):
-        remappings += [(f'visual_slam/image_{idx}', IMAGE_TOPIC.format(arm=arm, eye=eye)),
-                       (f'visual_slam/camera_info_{idx}', INFO_TOPIC.format(arm=arm, eye=eye))]
+        image, info = image_topics(arm, eye)
+        remappings += [(f'visual_slam/image_{idx}', image),
+                       (f'visual_slam/camera_info_{idx}', info)]
     parameters = {
         # true when replaying a bag with ros2 bag play --clock
         'use_sim_time': LaunchConfiguration('use_sim_time').perform(context).lower() == 'true',
@@ -290,7 +306,8 @@ def generate_launch_description():
                               description='2 (front), 4 (+ rear), 6 (+ left) or 8 (+ right): '
                                           'ZED X images, 2 per stereo pair'),
         DeclareLaunchArgument('cameras', default_value='',
-                              description=f'ZED set, comma separated among {ARMS} (e.g. left,right); '
+                              description=f'camera set, comma separated among {CAMERAS} (e.g. left,right, '
+                                          'blackfly, front,blackfly); '
                                           'overrides num_cameras. Empty: num_cameras'),
         DeclareLaunchArgument('robot_description', default_value='false',
                               description='start robot_state_publisher with the rover + AMIAD short rig '
