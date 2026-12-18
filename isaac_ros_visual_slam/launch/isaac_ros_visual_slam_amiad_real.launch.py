@@ -34,6 +34,16 @@ Inputs (camera index -> topic, optical frame):
     blackfly_<eye>_camera_optical_frame_epson
     imu:=true: /imu/data (frame imu_link), cuVSLAM VIO mode
 
+Calibration sets (calibration:=, amiad_nav/launch/vio_calibrations.py, default epson = everything above):
+epson_raw (Epson IMU) and sbg_raw (SBG PULSE-40, /sbg/imu/data, frame sbg_imu_link), Kalibr on the RAW images, SVGA
+only: camera poses amiad_nav/config/isaac/camera_poses_<set>.yaml in the IMU frame of the set, IMU noise
+imu_<imu>.yaml, images rectified by amiad_nav blackfly_rectify.py (onboard.launch.py calibration:=<set>, or
+rectify_raw.launch.py for a bag replay) on /zed_<arm>/zed_node/<eye>/gray/rect_<set>/{image,camera_info} and
+/stereo/blackfly_<eye>/rect_<set>/{image,camera_info}, optical frames <...>_camera_optical_frame_<set>.
+imu_topic, imu_rate and frame_suffix default to the values of the set.
+    ros2 launch isaac_ros_visual_slam isaac_ros_visual_slam_amiad_real.launch.py resolution:=svga num_cameras:=8 \
+        calibration:=sbg_raw imu:=true
+
 Tuning (tuning:=true, default): the official setting of the ZED set, amiad_nav/config/vio_tuning.yaml (cuvslam:
 <set>: imu, VIO or VO when imu:= is not given; imu_noise_scale, x the Kalibr noise of imu_epson.yaml; parameters,
 node parameters), generated from the evaluation (amiad_analyze_vio/tune_kalibr1207.py official). overrides:= is
@@ -57,6 +67,7 @@ Comparison with FAST-LIVO2 (output_frame:=livox_frame [odom_frame:=camera_init])
 """
 
 import os
+import sys
 
 import launch
 from ament_index_python.packages import get_package_share_directory
@@ -67,7 +78,7 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import ComposableNodeContainer, Node
 from launch_ros.descriptions import ComposableNode
 
-IMU_FRAME = 'imu_link'
+IMU_FRAME = 'imu_link'   # Epson IMU frame (calibration set epson; others: vio_calibrations imu_frame)
 
 # Stereo pairs in camera index order; num_cameras takes the first num_cameras / 2.
 # Order matters: cuVSLAM treats cameras (0,1), (2,3), ... as stereo pairs.
@@ -92,13 +103,20 @@ def amiad_config_dir():
         return os.path.normpath(os.path.join(here, '..', '..', '..', 'amiad_nav', 'config', 'isaac'))
 
 
-def load_calibration():
+# calibration sets (amiad_nav/launch/vio_calibrations.py, shared with Basalt, OKVIS2-X and the generators)
+sys.path.append(os.path.join(os.path.dirname(os.path.dirname(amiad_config_dir())), 'launch'))
+import vio_calibrations  # noqa: E402
+
+
+def load_calibration(calibration=vio_calibrations.DEFAULT_CALIBRATION):
     import yaml
     d = amiad_config_dir()
+    cal = vio_calibrations.calibration(calibration)
     # AMIAD_ISAAC_CAMERA_POSES: another camera_poses.yaml (offline evaluation of an older calibration)
-    with open(os.environ.get('AMIAD_ISAAC_CAMERA_POSES') or os.path.join(d, 'camera_poses.yaml')) as f:
+    with open(os.environ.get('AMIAD_ISAAC_CAMERA_POSES')
+              or os.path.join(d, f"camera_poses{cal['suffix']}.yaml")) as f:
         poses = yaml.safe_load(f)
-    with open(os.path.join(d, 'imu_epson.yaml')) as f:
+    with open(os.path.join(d, cal['imu_noise'])) as f:
         imu = yaml.safe_load(f)
     return ({res: {(arm, eye): tuple(float(x) for x in v)
                    for arm, eyes in arms.items() for eye, v in eyes.items()} for res, arms in poses.items()},
@@ -118,15 +136,10 @@ def load_tuning(arms):
     with open(path) as f:
         return (yaml.safe_load(f) or {}).get('cuvslam', {}).get(name, {}), path
 
-IMAGE_TOPIC = '/zed_{arm}/zed_node/{eye}/gray/rect/image'
-INFO_TOPIC = '/zed_{arm}/zed_node/{eye}/gray/rect/camera_info'
-BLACKFLY_TOPIC = '/stereo/blackfly_{eye}/rect/{kind}'
-
-
-def image_topics(arm, eye):
-    if arm == 'blackfly':
-        return BLACKFLY_TOPIC.format(eye=eye, kind='image'), BLACKFLY_TOPIC.format(eye=eye, kind='camera_info')
-    return IMAGE_TOPIC.format(arm=arm, eye=eye), INFO_TOPIC.format(arm=arm, eye=eye)
+def image_topics(arm, eye, calibration=vio_calibrations.DEFAULT_CALIBRATION):
+    """(image, camera_info) of a camera: /zed_<arm>/zed_node/<eye>/gray/rect<_set>/..., /stereo/blackfly_<eye>/..."""
+    return (vio_calibrations.image_topic(calibration, arm, eye, 'image'),
+            vio_calibrations.image_topic(calibration, arm, eye, 'camera_info'))
 
 # sync_matching_threshold_ms when sync_ms is empty: the 2 images of one ZED share a stamp, several ZED
 # streams are stamped independently
@@ -155,9 +168,14 @@ def optical_frame(arm, eye, suffix='_epson'):
 
 
 def launch_setup(context):
+    calibration = LaunchConfiguration('calibration').perform(context).strip() or vio_calibrations.DEFAULT_CALIBRATION
+    cal = vio_calibrations.calibration(calibration)
+    camera_poses, imu_noise = load_calibration(calibration)
+    imu_frame = cal['imu_frame']
     resolution = LaunchConfiguration('resolution').perform(context).strip().lower()
-    if resolution not in CAMERA_POSES:
-        raise RuntimeError(f"resolution must be one of {list(CAMERA_POSES)}, got '{resolution}'")
+    if resolution not in camera_poses:
+        raise RuntimeError(f"calibration {calibration}: resolution must be one of {list(camera_poses)}, "
+                           f"got '{resolution}'")
     camera_arg = LaunchConfiguration('cameras').perform(context).strip()
     if camera_arg:
         names = {a.strip() for a in camera_arg.split(',') if a.strip()}
@@ -170,7 +188,7 @@ def launch_setup(context):
         if num_cameras not in NUM_CAMERAS:
             raise RuntimeError(f"num_cameras must be one of {NUM_CAMERAS}, got '{num_cameras}'")
         arms = ARMS[:int(num_cameras) // 2]
-    poses = CAMERA_POSES[resolution]
+    poses = camera_poses[resolution]
     cameras = [(arm, eye) for arm in arms for eye in ('left', 'right')]
 
     tuning, tuning_path = load_tuning(arms) \
@@ -181,7 +199,9 @@ def launch_setup(context):
     # launch ran has these static TFs in /tf_static (calibration of that time); a replay with the
     # same names mixes them with the current CAMERA_POSES (cuVSLAM: "Rectified stereo camera mode
     # requires rectified stereo cameras"), so replays use another suffix
-    suffix = LaunchConfiguration('frame_suffix').perform(context).strip()
+    suffix = LaunchConfiguration('frame_suffix').perform(context).strip() or cal['optical_frame_suffix']
+    imu_topic = LaunchConfiguration('imu_topic').perform(context).strip() or cal['imu_topic']
+    imu_rate = float(LaunchConfiguration('imu_rate').perform(context).strip() or cal['imu_rate'])
     publish_tf = LaunchConfiguration('publish_tf').perform(context).lower() == 'true'
     sync_ms = LaunchConfiguration('sync_ms').perform(context).strip()
     sync_ms = float(sync_ms) if sync_ms else (SYNC_MS_ONE_ZED if len(arms) == 1 else SYNC_MS_MULTI_ZED)
@@ -197,7 +217,8 @@ def launch_setup(context):
         raise RuntimeError(f'align_frame:={align_frame} needs the TF {odom_frame} -> {align_frame} from '
                            f'another estimator: use publish_tf:=false or output_frame:=livox_frame')
 
-    actions = [LogInfo(msg=f'[visual_slam] {resolution}, {num_cameras} cameras ({", ".join(arms)}), '
+    actions = [LogInfo(msg=f'[visual_slam] calibration set {calibration} ({cal["description"]}), '
+                           f'{resolution}, {num_cameras} cameras ({", ".join(arms)}), '
                            f'sync {sync_ms} ms, {"VIO" if use_imu else "multi camera"}, '
                            f'pose of {output_frame} in {odom_frame}'
                            + ('' if publish_odom_tf or not publish_tf else
@@ -206,16 +227,16 @@ def launch_setup(context):
 
     actions += [
         Node(package='tf2_ros', executable='static_transform_publisher',
-             name=f'epson_{IMU_FRAME}_to_zed_{arm}_{eye}',
+             name=f'{calibration}_{imu_frame}_to_zed_{arm}_{eye}',
              arguments=['--x', str(x), '--y', str(y), '--z', str(z),
                         '--qx', str(qx), '--qy', str(qy), '--qz', str(qz), '--qw', str(qw),
-                        '--frame-id', IMU_FRAME, '--child-frame-id', optical_frame(arm, eye, suffix)])
+                        '--frame-id', imu_frame, '--child-frame-id', optical_frame(arm, eye, suffix)])
         for arm, eye in cameras
         for x, y, z, qx, qy, qz, qw in [poses[(arm, eye)]]]
 
     remappings = []
     for idx, (arm, eye) in enumerate(cameras):
-        image, info = image_topics(arm, eye)
+        image, info = image_topics(arm, eye, calibration)
         remappings += [(f'visual_slam/image_{idx}', image),
                        (f'visual_slam/camera_info_{idx}', info)]
     parameters = {
@@ -243,13 +264,13 @@ def launch_setup(context):
         'enable_landmarks_view': True,
     }
     if use_imu:
-        remappings.append(('visual_slam/imu', LaunchConfiguration('imu_topic').perform(context)))
+        remappings.append(('visual_slam/imu', imu_topic))
         parameters.update({
-            'imu_frame': IMU_FRAME,
-            # Epson G366 noise model, amiad_nav/config/isaac/imu_epson.yaml, x the tuned scale
+            'imu_frame': imu_frame,
+            # noise model of the IMU of the set, amiad_nav/config/isaac/imu_<imu>.yaml, x the tuned scale
             **{k: v if k == 'calibration_frequency' else v * float(tuning.get('imu_noise_scale', 1))
-               for k, v in IMU_NOISE.items()},
-            'imu_jitter_threshold_ms': 2000.0 / float(LaunchConfiguration('imu_rate').perform(context)),
+               for k, v in imu_noise.items()},
+            'imu_jitter_threshold_ms': 2000.0 / imu_rate,
         })
 
     if tuning:
@@ -332,18 +353,24 @@ def generate_launch_description():
         DeclareLaunchArgument('tuning', default_value='true',
                               description='true: official setting of the ZED set (amiad_nav/config/vio_tuning.yaml);'
                                           ' false: the launch values'),
-        DeclareLaunchArgument('imu_topic', default_value='/imu/data',
-                              description='Epson IMU topic (imu:=true)'),
-        DeclareLaunchArgument('imu_rate', default_value='400.0',
-                              description='IMU output rate [Hz], for the IMU jitter check '
-                                          '(onboard.launch.py imu_dout_rate 8 = 400 Hz)'),
+        DeclareLaunchArgument('calibration', default_value=vio_calibrations.DEFAULT_CALIBRATION,
+                              description=f'calibration set {list(vio_calibrations.CALIBRATIONS)}: epson (Epson IMU, '
+                                          'ZED SDK rectified images), epson_raw / sbg_raw (Epson / SBG IMU, raw images '
+                                          'rectified by amiad_nav blackfly_rectify.py, svga only)'),
+        DeclareLaunchArgument('imu_topic', default_value='',
+                              description='IMU topic (imu:=true); empty: the one of the calibration set '
+                                          '(/imu/data Epson, /sbg/imu/data SBG)'),
+        DeclareLaunchArgument('imu_rate', default_value='',
+                              description='IMU output rate [Hz], for the IMU jitter check; empty: the one of the '
+                                          'calibration set (Epson 400 Hz, onboard.launch.py imu_dout_rate 8; SBG 500 Hz)'),
         DeclareLaunchArgument('sync_ms', default_value='',
                               description='max stamp difference [ms] between the images of one frame '
                                           f'(empty: {SYNC_MS_ONE_ZED} for 1 ZED, {SYNC_MS_MULTI_ZED} for several)'),
         DeclareLaunchArgument('use_sim_time', default_value='false',
                               description='true: /clock time, to replay a bag (ros2 bag play --clock)'),       
-        DeclareLaunchArgument('frame_suffix', default_value='_epson',
+        DeclareLaunchArgument('frame_suffix', default_value='',
                               description='camera optical frames zed_<arm>_<eye>_camera_optical_frame<suffix>; '
+                                          'empty: the one of the calibration set (_epson, _epson_raw, _sbg_raw); '
                                           'bag replays: another one (e.g. _epson_replay), the bag '
                                           '/tf_static already has the _epson ones of the recording'),
         DeclareLaunchArgument('overrides', default_value='',
